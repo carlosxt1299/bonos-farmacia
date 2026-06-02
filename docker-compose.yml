@@ -1,0 +1,62 @@
+version: '3.8'
+
+services:
+  db:
+    image: mysql:8.0
+    container_name: bonos_mysql
+    restart: always
+    environment:
+      MYSQL_DATABASE: bonos_db
+      MYSQL_USER: user
+      MYSQL_PASSWORD: password
+      MYSQL_ROOT_PASSWORD: root_password
+    ports:
+      - "3310:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./backend/data/backup_maestra.sql:/docker-entrypoint-initdb.d/01-init.sql
+    networks:
+      - bonos-network
+
+  backend:
+    build: ./backend
+    container_name: bonos_backend
+    restart: always
+    depends_on:
+      - db
+    env_file:
+      - ./backend/.env
+    environment:
+      - DB_HOST=db
+      - DB_PORT=3306
+      - DB_NAME=bonos_db
+      - DB_USER=user
+      - DB_PASSWORD=password
+    ports:
+      - "8005:8000"
+    volumes:
+      - ./backend/app_uploads:/app/app_uploads
+    networks:
+      - bonos-network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: http://localhost:8005
+    container_name: bonos_frontend
+    restart: always
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    networks:
+      - bonos-network
+
+networks:
+  bonos-network:
+    driver: bridge
+
+volumes:
+  mysql_data:
