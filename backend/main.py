@@ -6,6 +6,10 @@ from datetime import datetime, timedelta
 import os
 import sys
 from asgiref.sync import sync_to_async
+from dotenv import load_dotenv
+
+# Cargar variables de entorno
+load_dotenv()
 
 # Añadir la carpeta actual al path para encontrar src
 sys.path.insert(0, os.getcwd())
@@ -14,11 +18,18 @@ from src.services.database_service import setup_django
 
 app = FastAPI(title="Sistema de Bonos - API")
 
-# Configuración de CORS Total para Desarrollo
+# Configuración de CORS
+origins = [
+    "https://bonosfarmacia.cxuct.com",
+    "http://localhost:8080",
+    "http://localhost:5173",
+    "*"
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False, # Cambiado a False cuando se usa "*" para evitar conflictos de seguridad
+    allow_origins=origins,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -137,83 +148,89 @@ async def procesar_documentos(
             img_paths.append(img_path)
             
         # 4. Llamar al motor de sincronización (importado dinámicamente o refactorizado)
-        # Por ahora, usamos una versión simplificada integrada
-        from src.processors.image_processor import ImageProcessor
-        from src.processors.pdf_processor import PDFProcessor
-        
-        img_proc = ImageProcessor()
-        pdf_proc = PDFProcessor()
-        
-        # Procesar PDF
-        corte_data = pdf_proc.process_corte_caja_pdf(pdf_path)
-        
-        # Procesar Imágenes
-        facturas_ocr = []
-        for p in img_paths:
-            with open(p, 'rb') as f:
-                facturas_ocr.extend(img_proc.process_image(f.read()))
-        
-        # Cruce y Guardado (Lógica de sincronizar.py adaptada)
-        from src.models.models import ProductoBono, RegistroBono
-        from django.db import transaction
-        from thefuzz import fuzz
-        
-        maestra = await sync_to_async(lambda: list(ProductoBono.objects.filter(activo=True)))()
-        productos_por_factura = {}
-        for p in corte_data.productos:
-            corr = str(p.correlativo).strip()
-            if corr not in productos_por_factura: productos_por_factura[corr] = []
-            productos_por_factura[corr].append(p)
+        try:
+            from src.processors.image_processor import ImageProcessor
+            from src.processors.pdf_processor import PDFProcessor
             
-        guardados = 0
-        
-        for f_ocr in facturas_ocr:
-            corr = str(f_ocr.correlativo).strip()
-            if corr in productos_por_factura:
-                ventas_agrupadas = {}
-                for p_corte in productos_por_factura[corr]:
-                    desc_corte = p_corte.descripcion.upper()
-                    maestra_item = None
-                    mejor_score = 0
-                    for item in maestra:
-                        score = fuzz.token_set_ratio(item.descripcion.upper(), desc_corte)
-                        if score > 88 and score > mejor_score:
-                            mejor_score = score
-                            maestra_item = item
-                    
-                    if maestra_item:
-                        m_id = maestra_item.id_producto
-                        if m_id not in ventas_agrupadas:
-                            ventas_agrupadas[m_id] = {'item': maestra_item, 'cant': 0, 'desc': p_corte.descripcion}
-                        ventas_agrupadas[m_id]['cant'] += int(p_corte.cantidad)
+            img_proc = ImageProcessor()
+            pdf_proc = PDFProcessor()
+            
+            # Procesar PDF
+            corte_data = pdf_proc.process_corte_caja_pdf(pdf_path)
+            
+            # Procesar Imágenes
+            facturas_ocr = []
+            for p in img_paths:
+                with open(p, 'rb') as f:
+                    facturas_ocr.extend(img_proc.process_image(f.read()))
+            
+            # Cruce y Guardado (Lógica de sincronizar.py adaptada)
+            from src.models.models import ProductoBono, RegistroBono
+            from django.db import transaction
+            from thefuzz import fuzz
+            
+            maestra = await sync_to_async(lambda: list(ProductoBono.objects.filter(activo=True)))()
+            productos_por_factura = {}
+            for p in corte_data.productos:
+                corr = str(p.correlativo).strip()
+                if corr not in productos_por_factura: productos_por_factura[corr] = []
+                productos_por_factura[corr].append(p)
                 
-                # Persistencia
-                for m_id, data in ventas_agrupadas.items():
-                    def save_registro():
-                        # Usar la fecha extraída por la IA (f_ocr.fecha) 
-                        # para asegurar que el reporte sea fiel al día de la venta
-                        r, created = RegistroBono.objects.get_or_create(
-                            correlativo_factura=corr,
-                            producto=data['item'],
-                            defaults={
-                                'serie_factura': f_ocr.serie,
-                                'fecha_factura': f_ocr.fecha, # FECHA REAL DE LA FACTURA
-                                'vendedor': f_ocr.vendedor,
-                                'descripcion_producto': data['desc'],
-                                'cantidad': data['cant'],
-                                'monto_bono_unitario': data['item'].bono,
-                                'monto_total_bono': data['item'].bono * data['cant'],
-                                'archivo_origen_imagen': "web_upload",
-                                'archivo_origen_pdf': pdf_corte.filename
-                            }
-                        )
-                        return created
-                    
-                    if await sync_to_async(save_registro)():
-                        guardados += 1
+            guardados = 0
+            
+            for f_ocr in facturas_ocr:
+                corr = str(f_ocr.correlativo).strip()
+                if corr in productos_por_factura:
+                    ventas_agrupadas = {}
+                    for p_corte in productos_por_factura[corr]:
+                        desc_corte = p_corte.descripcion.upper()
+                        maestra_item = None
+                        mejor_score = 0
+                        for item in maestra:
+                            score = fuzz.token_set_ratio(item.descripcion.upper(), desc_corte)
+                            if score > 88 and score > mejor_score:
+                                mejor_score = score
+                                maestra_item = item
                         
-        return {"status": "success", "bonos_guardados": guardados}
-        
+                        if maestra_item:
+                            m_id = maestra_item.id_producto
+                            if m_id not in ventas_agrupadas:
+                                ventas_agrupadas[m_id] = {'item': maestra_item, 'cant': 0, 'desc': p_corte.descripcion}
+                            ventas_agrupadas[m_id]['cant'] += int(p_corte.cantidad)
+                    
+                    # Persistencia
+                    for m_id, data in ventas_agrupadas.items():
+                        def save_registro():
+                            r, created = RegistroBono.objects.get_or_create(
+                                correlativo_factura=corr,
+                                producto=data['item'],
+                                defaults={
+                                    'serie_factura': f_ocr.serie,
+                                    'fecha_factura': f_ocr.fecha,
+                                    'vendedor': f_ocr.vendedor,
+                                    'descripcion_producto': data['desc'],
+                                    'cantidad': data['cant'],
+                                    'monto_bono_unitario': data['item'].bono,
+                                    'monto_total_bono': data['item'].bono * data['cant'],
+                                    'archivo_origen_imagen': "web_upload",
+                                    'archivo_origen_pdf': pdf_corte.filename
+                                }
+                            )
+                            return created
+                        
+                        if await sync_to_async(save_registro)():
+                            guardados += 1
+                            
+            return {"status": "success", "bonos_guardados": guardados}
+            
+        except Exception as e:
+            import logging
+            logging.error(f"Error en el procesamiento de documentos: {str(e)}")
+            raise HTTPException(
+                status_code=500, 
+                detail=f"Error procesando documentos: {str(e)}"
+            )
+            
     finally:
         # Limpieza (opcional, podrías querer guardar los archivos por auditoría)
         # shutil.rmtree(upload_dir)
